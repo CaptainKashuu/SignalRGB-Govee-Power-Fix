@@ -18,7 +18,7 @@ Item {
             width: parent.width
             color: theme.secondarytextcolor
             wrapMode: Text.WordWrap
-            text: "Experimental LAN integration. Enable LAN Control in Govee Home. Supports H6004 and H619Z with uniform color and external power control."
+            text: "Experimental LAN integration. Enable LAN Control in Govee Home. H6004 uniform color; H619Z segmented streaming. Both are gated by LAN power status."
         }
 
         Text {

@@ -1,25 +1,22 @@
-# Govee Power Aware — experimental v0.4
+# Govee Power Aware — experimental v0.5
 
-Independent SignalRGB network add-on. Not affiliated with SignalRGB or Govee.
-Supports the Govee H6004 bulb and H619Z strip using the documented uniform-color LAN protocol. It never sends a power-on command; a fresh confirmed-on LAN status is required before a color update. There are no fixed local IP addresses, MAC addresses, API keys or account details in the code.
+Independent SignalRGB network add-on; not affiliated with SignalRGB or Govee.
+Supports the H6004 bulb and H619Z (3 m RGBIC Pro) strip. No fixed local IPs, MAC addresses, accounts, API keys, or explicit power-on commands.
 
-- H6004: power and Solid Color synchronization physically confirmed on v0.3.
-- H619Z: new v0.4 uniform-color support; simulated tests only. Live device behavior remains to be tested.
-- Both devices are single-color only (no individually addressable RGBIC segments); approximately two color updates per second.
-- Unknown or stale status prevents color output. A short race window between a status response and a color write remains.
+- **H6004:** Same colorwc renderer, retry policy, 500 ms status polling and fresh-ON gating as v0.4. Physical power and solid-color behavior confirmed on the previous release.
+- **H619Z:** Restores the stock plugin's DreamView/Razer 12-segment frame format. Up to approximately 30 RGB frames/second while a fresh LAN reply confirms the strip is ON. Polls power every 150 ms; pauses frames when power is OFF, unknown or older than 400 ms. Enters stream mode only when confirmed ON. No direct power command. Sends occasional identical frames to keep a static stream alive.
+- A short race between external power changes and status replies remains. Streaming-mode behavior, actual achievable FPS and Google Home power control must be verified on the real strip. If power control regresses, return to v0.4.
+- No Logitech plugin changes.
 
-## Install / update
+## Update
 
-1. Disable the stock Govee add-on, which also uses UDP port 4002.
-2. Enable this add-on and fully restart SignalRGB.
-3. Keep LAN Control enabled for each device in Govee Home.
-4. Look for "Govee H6004 (Power Aware)" and "Govee H619Z (Power Aware)".
-5. Test Solid Color and turn each device off and on independently through Google Home.
-6. If needed, revert to v0.3 through the repository's commit history or disable this add-on and restore the stock integration.
+1. Extract this archive and replace all three corresponding files in the existing GitHub add-on repository. Commit the update.
+2. Leave the original stock Govee add-on disabled (shared UDP port 4002).
+3. Completely quit and reopen SignalRGB. Keep Govee LAN Control enabled.
+4. Look for `[H619Z PA 0.5]` and `ON: segmented stream allowed.` in the H619Z console.
+5. Test Neon Shift or another animated effect; then turn the desk strip off via Google Home while the effect is running, wait at least 5 seconds, and turn it on.
+6. Verify H6004 power control and the G203 mouse are still working. If needed, restore the previous v0.4 repository commit and fully restart SignalRGB.
 
-Other Govee models are intentionally excluded. The strip's 12-pixel layout footprint samples its center to produce a uniform RGB color; it does not activate DreamView/Razer streaming.
+## Validation
 
-## Protocol references
-
-- Govee LAN API: https://app-h5.govee.com/user-manual/wlan-guide
-- SignalRGB developer documentation: https://docs.signalrgb.com/developer/plugins/
+JavaScript syntax checked. Simulated tests verify 12 separate RGB segments, frame checksum, rate limiting (25 frames/second with simulated 10 ms render cadence), static keepalive, independent device handling, pausing on OFF/unknown/stale status, resuming on confirmed ON, shutdown release only when ON, and preservation of the bulb renderer. Physical hardware not tested by the author.

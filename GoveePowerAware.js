@@ -1,12 +1,18 @@
 // Independent test integration for SignalRGB and the Govee H6004 / H619Z.
-// Uses the documented Govee LAN commands; no account or API key required.
+// H6004: uniform LAN color. H619Z: the stock-style DreamView/Razer frame format.
+// No account or API key required.
 // No explicit power-on command is ever sent.
 
 const MODELS = {
     H6004: { label: "Govee H6004 (Power Aware)", pixels: 20, sample: 10, kind: "Bulb" },
     H619Z: { label: "Govee H619Z (Power Aware)", pixels: 12, sample: 6, kind: "Strip" }
 };
-const TAG = "[Govee PA 0.4]";
+const TAG = "[Govee PA 0.5]";
+const STRIP_POLL_MS = 150;
+const STRIP_FRESH_MS = 400;
+const STRIP_FRAME_MS = 33;
+const STRIP_KEEPALIVE_MS = 250;
+const STRIP_READY_MS = 30;
 
 function supported(sku) {
     return Object.prototype.hasOwnProperty.call(MODELS, sku);
@@ -16,7 +22,7 @@ const FRESH_MS = 1000;
 const DISCOVERY_MS = 15000;
 
 export function Name() { return "Govee H6004 Power Aware"; }
-export function Version() { return "0.4.0"; }
+export function Version() { return "0.5.0"; }
 export function Type() { return "network"; }
 export function Publisher() { return "Independent test integration"; }
 export function Size() { return [20, 1]; }
@@ -35,8 +41,15 @@ let started = 0;
 let warned = false;
 let profile = null;
 
+// Strip renderer only. The H6004 retains its existing power gate.
+let streamActive = false;
+let streamReadyAt = 0;
+let streamLastFrame = null;
+let streamLastWrite = -Infinity;
+let streamLastLog = -Infinity;
+
 function report(message) {
-    device.log("[" + (profile ? controller.sku : "Govee") + " PA 0.4] " + message);
+    device.log("[" + (profile ? controller.sku : "Govee") + " PA 0.5] " + message);
 }
 
 function normalizeRgb(values) {
@@ -56,8 +69,8 @@ export function Initialize() {
     if (!profile) return;
     device.addFeature("udp");
     device.setName(profile.label);
-    // Both devices use one safe uniform LAN color. The center of the
-    // virtual footprint is sampled; per-segment streaming is not enabled.
+    if (controller.sku === "H619Z") device.addFeature("base64");
+    // The bulb samples its center. The strip samples all twelve segments.
     const names = [];
     const positions = [];
     for (let x = 0; x < profile.pixels; x++) {
@@ -75,12 +88,96 @@ export function Initialize() {
     lastDiagnostic = -Infinity;
     started = Date.now();
     warned = false;
-    report("Active; waiting for LAN power status.");
+    streamActive = false;
+    streamReadyAt = 0;
+    streamLastFrame = null;
+    streamLastWrite = -Infinity;
+    streamLastLog = -Infinity;
+    report("Active; waiting for LAN power status." +
+        (controller.sku === "H619Z" ? " 12-segment stream, max 30 fps." : ""));
+}
+
+// Uses the existing H619Z DreamView packet format from the stock plugin:
+// header, all 12 RGB triples, XOR checksum, Base64 in the razer LAN command.
+function transmitStripFrame(colors) {
+    const packet = [0xBB, 0x00, 0x20, 0xB0, 0x01, profile.pixels].concat(colors);
+    let checksum = 0;
+    for (const byte of packet) checksum ^= byte;
+    packet.push(checksum);
+    return udp.send(controller.ip, 4003, JSON.stringify({
+        msg: { cmd: "razer", data: { pt: base64.Encode(packet) } }
+    }));
+}
+
+function freshStripOn(now) {
+    const stamp = Number(controller.statusAt || 0);
+    return stamp > 0 && stamp >= started && now >= stamp &&
+        now - stamp <= STRIP_FRESH_MS && controller.power === 1;
+}
+
+function renderStrip(now) {
+    const stamp = Number(controller.statusAt || 0);
+    const fresh = stamp > 0 && stamp >= started && now >= stamp &&
+        now - stamp <= STRIP_FRESH_MS;
+    const allowed = freshStripOn(now);
+
+    if (!allowed) {
+        if (modeSeen !== (fresh && controller.power === 0 ? 0 : -1)) {
+            modeSeen = fresh && controller.power === 0 ? 0 : -1;
+            report(modeSeen === 0 ? "OFF: stream paused." : "Power unknown/stale: stream paused.");
+        }
+        // Never issue a stream or mode command while OFF or unconfirmed.
+        streamActive = false;
+        streamLastFrame = null;
+        streamLastWrite = -Infinity;
+    } else {
+        if (modeSeen !== 1) {
+            modeSeen = 1;
+            report("ON: segmented stream allowed.");
+        }
+        if (!streamActive) {
+            // Only enter streaming mode after a fresh confirmed ON reply.
+            // No power-on command is sent.
+            transmit("razer", { pt: "uwABsQEK" });
+            streamActive = true;
+            streamReadyAt = now + STRIP_READY_MS;
+            streamLastFrame = null;
+            report("DreamView stream mode requested.");
+        }
+        if (now >= streamReadyAt && now - streamLastWrite >= STRIP_FRAME_MS) {
+            const colors = [];
+            for (let x = 0; x < profile.pixels; x++) {
+                colors.push(...normalizeRgb(device.color(x, 0)));
+            }
+            if (colors.every(Number.isFinite)) {
+                const key = colors.join(",");
+                if (key !== streamLastFrame || now - streamLastWrite >= STRIP_KEEPALIVE_MS) {
+                    const result = transmitStripFrame(colors);
+                    streamLastFrame = key;
+                    streamLastWrite = now;
+                    if (now - streamLastLog >= 5000) {
+                        streamLastLog = now;
+                        report("Stream frame: " + profile.pixels + " segments; send result: " + String(result));
+                    }
+                }
+            }
+        }
+    }
+
+    if (now - lastPoll >= STRIP_POLL_MS) {
+        lastPoll = now;
+        transmit("devStatus", {});
+    }
 }
 
 export function Render() {
     if (!profile) return;
     const now = Date.now();
+    if (controller.sku === "H619Z") {
+        renderStrip(now);
+        device.pause(10);
+        return;
+    }
     const stamp = Number(controller.statusAt || 0);
     const power = controller.power;
     const fresh = stamp > handledStatus && stamp >= started &&
@@ -147,7 +244,12 @@ export function Render() {
 }
 
 export function Shutdown() {
-    // Leave the power and color state to Google Home or the Govee app.
+    // Release strip streaming mode only if the light is still confirmed ON.
+    // Never send a mode or color command to an OFF or unknown light.
+    if (profile && controller.sku === "H619Z" && streamActive && freshStripOn(Date.now())) {
+        transmit("razer", { pt: "uwABsQAL" });
+    }
+    streamActive = false;
     if (profile) report("Stopped; no power command sent.");
 }
 
