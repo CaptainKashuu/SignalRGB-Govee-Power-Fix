@@ -1,15 +1,22 @@
-// Independent test integration for SignalRGB and the Govee H6004.
+// Independent test integration for SignalRGB and the Govee H6004 / H619Z.
 // Uses the documented Govee LAN commands; no account or API key required.
 // No explicit power-on command is ever sent.
 
-const MODEL = "H6004";
-const TAG = "[H6004 PA 0.3]";
+const MODELS = {
+    H6004: { label: "Govee H6004 (Power Aware)", pixels: 20, sample: 10, kind: "Bulb" },
+    H619Z: { label: "Govee H619Z (Power Aware)", pixels: 12, sample: 6, kind: "Strip" }
+};
+const TAG = "[Govee PA 0.4]";
+
+function supported(sku) {
+    return Object.prototype.hasOwnProperty.call(MODELS, sku);
+}
 const POLL_MS = 500;
 const FRESH_MS = 1000;
 const DISCOVERY_MS = 15000;
 
 export function Name() { return "Govee H6004 Power Aware"; }
-export function Version() { return "0.3.0"; }
+export function Version() { return "0.4.0"; }
 export function Type() { return "network"; }
 export function Publisher() { return "Independent test integration"; }
 export function Size() { return [20, 1]; }
@@ -26,9 +33,10 @@ let lastSend = -Infinity;
 let lastDiagnostic = -Infinity;
 let started = 0;
 let warned = false;
+let profile = null;
 
 function report(message) {
-    device.log(TAG + " " + message);
+    device.log("[" + (profile ? controller.sku : "Govee") + " PA 0.4] " + message);
 }
 
 function normalizeRgb(values) {
@@ -44,17 +52,19 @@ function transmit(command, data) {
 }
 
 export function Initialize() {
+    profile = supported(controller.sku) ? MODELS[controller.sku] : null;
+    if (!profile) return;
     device.addFeature("udp");
-    device.setName("Govee H6004 (Power Aware)");
-    // A visible virtual footprint for the single-zone bulb. The middle
-    // pixel represents the bulb; the other pixels make it easy to locate.
+    device.setName(profile.label);
+    // Both devices use one safe uniform LAN color. The center of the
+    // virtual footprint is sampled; per-segment streaming is not enabled.
     const names = [];
     const positions = [];
-    for (let x = 0; x < 20; x++) {
-        names.push("Bulb pixel " + (x + 1));
+    for (let x = 0; x < profile.pixels; x++) {
+        names.push(profile.kind + " pixel " + (x + 1));
         positions.push([x, 0]);
     }
-    device.setSize([20, 1]);
+    device.setSize([profile.pixels, 1]);
     device.setControllableLeds(names, positions);
     lastPoll = -Infinity;
     handledStatus = 0;
@@ -69,6 +79,7 @@ export function Initialize() {
 }
 
 export function Render() {
+    if (!profile) return;
     const now = Date.now();
     const stamp = Number(controller.statusAt || 0);
     const power = controller.power;
@@ -86,7 +97,7 @@ export function Render() {
             lastSend = -Infinity;
         }
         if (power === 1) {
-            const sample = device.color(10, 0);
+            const sample = device.color(profile.sample, 0);
             const rgb = normalizeRgb(sample);
             const desired = rgbKey(rgb);
             const observed = controller.reportedRgb;
@@ -100,7 +111,7 @@ export function Render() {
             if (changed || now - lastDiagnostic >= 5000) {
                 lastDiagnostic = now;
                 report("Canvas RGB: " + (desired || "invalid") +
-                    " | Bulb RGB: " + (observed || "unknown") +
+                    " | " + profile.kind + " RGB: " + (observed || "unknown") +
                     " | CT: " + temperature);
             }
             const alreadyMatches = observed === desired && temperature === 0;
@@ -119,7 +130,7 @@ export function Render() {
                     "; send result: " + String(result));
             } else if (alreadyMatches && attempts > 0 && attempts <= 3) {
                 attempts = 4;
-                report("Bulb confirmed RGB " + desired);
+                report(profile.kind + " confirmed RGB " + desired);
             }
         }
     }
@@ -137,7 +148,7 @@ export function Render() {
 
 export function Shutdown() {
     // Leave the power and color state to Google Home or the Govee app.
-    report("Stopped; no power command sent.");
+    if (profile) report("Stopped; no power command sent.");
 }
 
 // SignalRGB's network service listens on the Govee reply port.
@@ -164,8 +175,8 @@ function newRecord(event, data) {
         port: event.port,
         device: data.device,
         ip: data.ip,
-        sku: MODEL,
-        name: "Govee H6004 (Power Aware)",
+        sku: data.sku,
+        name: MODELS[data.sku].label,
         announced: false,
         power: -1,
         statusAt: 0,
@@ -182,7 +193,7 @@ export function DiscoveryService() {
     let unmatchedLogged = false;
 
     this.Initialize = function() {
-        service.log(TAG + " discovery ready; searching for H6004.");
+        service.log(TAG + " discovery ready; searching for H6004 and H619Z.");
     };
 
     this.Update = function() {
@@ -195,7 +206,7 @@ export function DiscoveryService() {
         }
         for (const entry of service.controllers) {
             const record = entry.obj || entry;
-            if (record.sku === MODEL && !record.announced) {
+            if (supported(record.sku) && !record.announced) {
                 record.announced = true;
                 service.updateController(record);
                 service.announceController(record);
@@ -214,11 +225,11 @@ export function DiscoveryService() {
         const data = message.data;
 
         if (message.cmd === "scan") {
-            if (data.sku !== MODEL || typeof data.ip !== "string" || !event.id) return;
+            if (!supported(data.sku) || typeof data.ip !== "string" || !event.id) return;
             const record = findRecord(event);
             if (!record) {
                 service.addController(newRecord(event, data));
-                service.log(TAG + " H6004 discovered.");
+                service.log(TAG + " " + data.sku + " discovered.");
             } else if (record.ip !== data.ip) {
                 record.ip = data.ip;
                 record.statusAt = 0;
@@ -231,15 +242,15 @@ export function DiscoveryService() {
         if (message.cmd !== "devStatus" && message.cmd !== "status") return;
         if (data.onOff !== 0 && data.onOff !== 1) return;
         const record = findRecord(event);
-        if (!record || record.sku !== MODEL) {
+        if (!record || !supported(record.sku)) {
             if (!unmatchedLogged) {
                 unmatchedLogged = true;
-                service.log(TAG + " received a status response without a matched H6004 sender.");
+                service.log(TAG + " received a status response without a matched supported sender.");
             }
             return;
         }
         if (record.power !== data.onOff) {
-            service.log(TAG + " LAN returned " + (data.onOff === 1 ? "ON" : "OFF"));
+            service.log(TAG + " " + record.sku + " LAN returned " + (data.onOff === 1 ? "ON" : "OFF"));
         }
         record.power = data.onOff;
         record.statusAt = Date.now();

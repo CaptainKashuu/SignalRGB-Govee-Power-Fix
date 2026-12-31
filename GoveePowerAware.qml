@@ -8,7 +8,7 @@ Item {
         spacing: 12
 
         Text {
-            text: "H6004 Power Aware"
+            text: "Govee Power Aware"
             color: theme.primarytextcolor
             font.pixelSize: 20
             font.bold: true
@@ -18,12 +18,12 @@ Item {
             width: parent.width
             color: theme.secondarytextcolor
             wrapMode: Text.WordWrap
-            text: "Experimental LAN integration. Enable LAN Control in Govee Home. Only H6004 bulbs are discovered; external power control is preserved when status replies are received."
+            text: "Experimental LAN integration. Enable LAN Control in Govee Home. Supports H6004 and H619Z with uniform color and external power control."
         }
 
         Text {
             color: theme.secondarytextcolor
-            text: service.controllers.length + " detected bulb(s)"
+            text: service.controllers.length + " detected device(s)"
         }
 
         Repeater {
