@@ -3,16 +3,16 @@
 // No explicit power-on command is ever sent.
 
 const MODEL = "H6004";
-const TAG = "[H6004 PA 0.2]";
+const TAG = "[H6004 PA 0.3]";
 const POLL_MS = 500;
 const FRESH_MS = 1000;
 const DISCOVERY_MS = 15000;
 
 export function Name() { return "Govee H6004 Power Aware"; }
-export function Version() { return "0.2.0"; }
+export function Version() { return "0.3.0"; }
 export function Type() { return "network"; }
 export function Publisher() { return "Independent test integration"; }
-export function Size() { return [1, 1]; }
+export function Size() { return [20, 1]; }
 export function DefaultPosition() { return [50, 50]; }
 export function DefaultScale() { return 8; }
 export function SubdeviceController() { return false; }
@@ -20,7 +20,10 @@ export function SubdeviceController() { return false; }
 let lastPoll = -Infinity;
 let handledStatus = 0;
 let modeSeen = null;
-let sentColor = null;
+let requestedColor = null;
+let attempts = 0;
+let lastSend = -Infinity;
+let lastDiagnostic = -Infinity;
 let started = 0;
 let warned = false;
 
@@ -29,7 +32,7 @@ function report(message) {
 }
 
 function normalizeRgb(values) {
-    return values.map(value => Math.max(0, Math.min(255, Math.round(Number(value)))));
+    return [values[0], values[1], values[2]].map(value => Math.max(0, Math.min(255, Math.round(Number(value)))));
 }
 
 function rgbKey(values) {
@@ -37,18 +40,29 @@ function rgbKey(values) {
 }
 
 function transmit(command, data) {
-    udp.send(controller.ip, 4003, { msg: { cmd: command, data: data } });
+    return udp.send(controller.ip, 4003, { msg: { cmd: command, data: data } });
 }
 
 export function Initialize() {
     device.addFeature("udp");
     device.setName("Govee H6004 (Power Aware)");
-    device.setSize([1, 1]);
-    device.setControllableLeds(["Bulb"], [[0, 0]]);
+    // A visible virtual footprint for the single-zone bulb. The middle
+    // pixel represents the bulb; the other pixels make it easy to locate.
+    const names = [];
+    const positions = [];
+    for (let x = 0; x < 20; x++) {
+        names.push("Bulb pixel " + (x + 1));
+        positions.push([x, 0]);
+    }
+    device.setSize([20, 1]);
+    device.setControllableLeds(names, positions);
     lastPoll = -Infinity;
     handledStatus = 0;
     modeSeen = null;
-    sentColor = null;
+    requestedColor = null;
+    attempts = 0;
+    lastSend = -Infinity;
+    lastDiagnostic = -Infinity;
     started = Date.now();
     warned = false;
     report("Active; waiting for LAN power status.");
@@ -67,22 +81,45 @@ export function Render() {
         if (modeSeen !== power) {
             report(power === 1 ? "ON: sync allowed." : "OFF: sync paused.");
             modeSeen = power;
-            sentColor = null;
+            requestedColor = null;
+            attempts = 0;
+            lastSend = -Infinity;
         }
         if (power === 1) {
-            const rgb = normalizeRgb(device.color(0, 0));
+            const sample = device.color(10, 0);
+            const rgb = normalizeRgb(sample);
             const desired = rgbKey(rgb);
-            // The returned color also prevents redundant sends after a reload.
-            const alreadyMatches = controller.reportedRgb === desired &&
-                Number(controller.reportedTemperature) === 0;
-            if (desired !== null && desired !== sentColor && !alreadyMatches) {
-                transmit("colorwc", {
+            const observed = controller.reportedRgb;
+            const temperature = Number(controller.reportedTemperature);
+            const changed = desired !== requestedColor;
+            if (changed) {
+                requestedColor = desired;
+                attempts = 0;
+                lastSend = -Infinity;
+            }
+            if (changed || now - lastDiagnostic >= 5000) {
+                lastDiagnostic = now;
+                report("Canvas RGB: " + (desired || "invalid") +
+                    " | Bulb RGB: " + (observed || "unknown") +
+                    " | CT: " + temperature);
+            }
+            const alreadyMatches = observed === desired && temperature === 0;
+            // At most three writes per requested color, with a 1.5s retry
+            // spacing. Every write still needs a new confirmed ON status.
+            // Once the device confirms the color, stop retrying.
+            if (desired !== null && !alreadyMatches && attempts < 3 &&
+                now - lastSend >= 1500) {
+                const result = transmit("colorwc", {
                     color: { r: rgb[0], g: rgb[1], b: rgb[2] },
                     colorTemInKelvin: 0
                 });
-                sentColor = desired;
-            } else if (alreadyMatches) {
-                sentColor = desired;
+                attempts++;
+                lastSend = now;
+                report("colorwc " + desired + " attempt " + attempts +
+                    "; send result: " + String(result));
+            } else if (alreadyMatches && attempts > 0 && attempts <= 3) {
+                attempts = 4;
+                report("Bulb confirmed RGB " + desired);
             }
         }
     }
