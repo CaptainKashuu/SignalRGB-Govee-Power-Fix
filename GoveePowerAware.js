@@ -7,8 +7,13 @@ const MODELS = {
     H6004: { label: "Govee H6004 (Power Aware)", pixels: 20, sample: 10, kind: "Bulb" },
     H619Z: { label: "Govee H619Z (Power Aware)", pixels: 12, sample: 6, kind: "Strip" }
 };
-const TAG = "[Govee PA 0.7]";
-const STRIP_POLL_MS = 150;
+const TAG = "[Govee PA 0.8]";
+// Match the stock strip streaming heartbeat and reduce excessive polling.
+// devStatus remains the primary power query; status is a second read-only probe.
+const STRIP_POLL_MS = 500;
+const STRIP_HEARTBEAT_MS = 1000;
+const STRIP_QUERY_GAP_MS = 150;
+const STRIP_DIAGNOSTIC_MS = 5000;
 // SignalRGB may propagate LAN replies to the renderer about once per second.
 const STRIP_FRESH_MS = 2000;
 // A short stale interval pauses frames, but does not re-enter DreamView.
@@ -28,7 +33,7 @@ const BULB_RETRY_MS = 1500;
 const DISCOVERY_MS = 15000;
 
 export function Name() { return "Govee H6004 Power Aware"; }
-export function Version() { return "0.7.0"; }
+export function Version() { return "0.8.0"; }
 export function Type() { return "network"; }
 export function Publisher() { return "Independent test integration"; }
 export function Size() { return [20, 1]; }
@@ -49,15 +54,17 @@ let started = 0;
 let warned = false;
 let profile = null;
 
-// Strip renderer only. Unchanged from v0.6.
+// Strip renderer and read-only heartbeat state.
 let streamActive = false;
 let streamReadyAt = 0;
 let streamLastFrame = null;
 let streamLastWrite = -Infinity;
 let streamLastLog = -Infinity;
+let stripLastHeartbeat = -Infinity;
+let stripLastWaitLog = -Infinity;
 
 function report(message) {
-    device.log("[" + (profile ? controller.sku : "Govee") + " PA 0.7] " + message);
+    device.log("[" + (profile ? controller.sku : "Govee") + " PA 0.8] " + message);
 }
 
 function normalizeRgb(values) {
@@ -103,6 +110,8 @@ export function Initialize() {
     streamLastFrame = null;
     streamLastWrite = -Infinity;
     streamLastLog = -Infinity;
+    stripLastHeartbeat = -Infinity;
+    stripLastWaitLog = -Infinity;
     report("Active; waiting for LAN power status." +
         (controller.sku === "H619Z" ? " 12-segment stream, max 30 fps." : " Uniform color, max 8 updates/sec."));
 }
@@ -130,12 +139,15 @@ function renderStrip(now) {
     const validStamp = stamp > 0 && stamp >= started && now >= stamp;
     const confirmedOff = validStamp && controller.power === 0;
     const allowed = freshStripOn(now);
+    const age = validStamp ? Math.round(now - stamp) + " ms" : "never";
 
     if (!allowed) {
         const pausedMode = confirmedOff ? 0 : -1;
         if (modeSeen !== pausedMode) {
             modeSeen = pausedMode;
-            report(confirmedOff ? "OFF: stream paused." : "Power unknown/stale: frames paused.");
+            report(confirmedOff ? "OFF: stream paused." :
+                "Power unknown/stale: frames paused (status age " + age + ").");
+            stripLastWaitLog = now;
         }
         // A genuinely OFF strip or changed/missing device identity invalidates the mode.
         // For a brief stale-ON interval, stop sending every frame but keep mode ownership:
@@ -145,10 +157,15 @@ function renderStrip(now) {
         if (!briefStaleOn) streamActive = false;
         streamLastFrame = null;
         streamLastWrite = -Infinity;
+        if (!confirmedOff && now - stripLastWaitLog >= STRIP_DIAGNOSTIC_MS) {
+            stripLastWaitLog = now;
+            report("Waiting for genuine power response; devStatus/status probes continuing; status age " + age + ".");
+        }
     } else {
         if (modeSeen !== 1) {
             modeSeen = 1;
-            report(streamActive ? "ON: segmented stream resumed without mode reset." : "ON: segmented stream allowed.");
+            report((streamActive ? "ON: segmented stream resumed without mode reset." : "ON: segmented stream allowed.") +
+                " Reply: " + (controller.statusSource || "LAN status") + "; age " + age + ".");
         }
         if (!streamActive) {
             // Only enter streaming mode after a fresh confirmed ON reply.
@@ -172,16 +189,26 @@ function renderStrip(now) {
                     streamLastWrite = now;
                     if (now - streamLastLog >= 5000) {
                         streamLastLog = now;
-                        report("Stream frame: " + profile.pixels + " segments; send result: " + String(result));
+                        report("Stream frame: " + profile.pixels + " segments; send result: " + String(result) +
+                            "; power reply age " + age + "; source " + (controller.statusSource || "LAN status"));
                     }
                 }
             }
         }
     }
 
-    if (now - lastPoll >= STRIP_POLL_MS) {
+    // Two read-only queries, staggered to avoid bursting. The original
+    // DreamView sender includes a periodic "status" heartbeat alongside frames.
+    // Continue probing after a stale response so streaming can recover.
+    // A successful send NEVER counts as a confirmed power reply.
+    if (now - lastPoll >= STRIP_POLL_MS &&
+        now - stripLastHeartbeat >= STRIP_QUERY_GAP_MS) {
         lastPoll = now;
         transmit("devStatus", {});
+    } else if (now - stripLastHeartbeat >= STRIP_HEARTBEAT_MS &&
+        now - lastPoll >= STRIP_QUERY_GAP_MS) {
+        stripLastHeartbeat = now;
+        transmit("status", {});
     }
 }
 
@@ -314,7 +341,9 @@ function newRecord(event, data) {
         power: -1,
         statusAt: 0,
         reportedRgb: "",
-        reportedTemperature: -1
+        reportedTemperature: -1,
+        statusSource: "",
+        statusReplies: 0
     };
 }
 
@@ -324,6 +353,7 @@ export function DiscoveryService() {
     this.UdpListenPort = 4002;
     let nextScan = 0;
     let unmatchedLogged = false;
+    const stripLastServiceLog = Object.create(null);
 
     this.Initialize = function() {
         service.log(TAG + " discovery ready; searching for H6004 and H619Z.");
@@ -339,6 +369,13 @@ export function DiscoveryService() {
         }
         for (const entry of service.controllers) {
             const record = entry.obj || entry;
+            if (record.sku === "H619Z" && record.statusAt > 0 &&
+                now - record.statusAt > STRIP_FRESH_MS &&
+                now - (stripLastServiceLog[record.id] || 0) >= STRIP_DIAGNOSTIC_MS) {
+                stripLastServiceLog[record.id] = now;
+                service.log(TAG + " H619Z discovery has no fresh power reply; age " +
+                    (now - record.statusAt) + " ms; replies " + (record.statusReplies || 0) + ".");
+            }
             if (supported(record.sku) && !record.announced) {
                 record.announced = true;
                 service.updateController(record);
@@ -387,6 +424,14 @@ export function DiscoveryService() {
         }
         record.power = data.onOff;
         record.statusAt = Date.now();
+        record.statusSource = message.cmd;
+        record.statusReplies = (record.statusReplies || 0) + 1;
+        if (record.sku === "H619Z" &&
+            record.statusAt - (stripLastServiceLog[record.id] || 0) >= STRIP_DIAGNOSTIC_MS) {
+            stripLastServiceLog[record.id] = record.statusAt;
+            service.log(TAG + " H619Z received power=" + data.onOff +
+                "; response=" + message.cmd + "; replies=" + record.statusReplies + ".");
+        }
         record.reportedRgb = data.color ?
             rgbKey(normalizeRgb([data.color.r, data.color.g, data.color.b])) || "" : "";
         record.reportedTemperature = Number(data.colorTemInKelvin === undefined ? -1 : data.colorTemInKelvin);

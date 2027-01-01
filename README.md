@@ -1,48 +1,45 @@
-# Govee Power Aware — experimental v0.7
+# Govee Power Aware — experimental v0.8
 
 Independent SignalRGB network add-on; not affiliated with SignalRGB or Govee.
-Supports H6004 bulbs and H619Z (3 m RGBIC Pro) strips. No fixed local IPs,
-MAC addresses, accounts, API keys, or explicit power-on commands.
+Supports H6004 bulbs and H619Z RGBIC Pro strips. No fixed local IP addresses,
+MAC addresses, API keys, accounts or explicit power-on commands.
 
-## Changes from v0.6
+## Changes from v0.7
 
-- H6004: uses the newest Canvas color on a paced 125 ms output interval,
-  rather than waiting for a separate power-status response for every
-  changed color. This raises the software cap to 8 color updates/second
-  during animations. It uses the existing LAN colorwc command.
-- H6004: retains the 500 ms status polling and original 1,000 ms maximum
-  ON-status age. No color writes are made on confirmed OFF, stale status or
-  unknown power. Unchanged static colors are not continuously sent;
-  unconfirmed static colors get at most three attempts, spaced 1.5 seconds
-  apart and requiring a subsequent status response for a retry.
-- H619Z: retains v0.6 streaming unchanged, including 12 independent RGB
-  segments, up to 30 fps, 2-second ON-status freshness and no unnecessary
-  re-entry into DreamView during brief stale intervals.
-- No Logitech changes.
+- H619Z: restores the stock DreamView renderer's periodic `status` heartbeat
+  (once per second), alongside the usual `devStatus` power query at 500 ms.
+  Queries are staggered and continue during a stale-power pause to recover
+  when a genuine reply resumes. This reduces status-query traffic from v0.7.
+- H619Z: keeps 12 independent segments and up to about 30 FPS. Keeps the
+  two-second maximum ON-status age. A confirmed OFF, missing, or stale
+  response pauses color and mode writes; no successful UDP send is treated
+  as an affirmation of power. Brief stale intervals preserve stream mode.
+- H619Z: device console reports the age/source of the last actual power
+  response, and discovery console logs received replies or stale ages. These
+  diagnostics distinguish missing replies from a renderer update problem.
+- H6004: v0.7 renderer and polling policy are unchanged. No Logitech changes.
 
 ## Update and test
 
-1. Extract this archive and replace the three corresponding files in the
-   existing GitHub add-on repository. Commit the update.
-2. Leave the stock Govee add-on disabled (shared UDP port 4002).
-3. Completely quit and reopen SignalRGB. Keep Govee LAN Control enabled.
-4. Look for `[H6004 PA 0.7]` in the bulb console.
-5. Disable the desk strip temporarily and compare the bulb's response to
-   a static color and a slow animated effect. Watch for flicker.
-6. While animation is running, turn the bulb OFF with Google Home and
-   confirm it stays OFF for at least ten seconds. Turn it back ON.
-7. Enable the desk strip, verify both devices animate and test both OFF/ON
-   controls again.
+1. Extract the archive and replace its three files in the existing GitHub
+   add-on repository. Commit, fully quit SignalRGB, and relaunch it.
+2. Keep the stock Govee integration disabled and LAN Control enabled.
+3. Confirm the H619Z device console shows `[H619Z PA 0.8]`.
+4. Run Rainbow for at least two minutes. Check whether it freezes or flickers.
+5. Test Google Home OFF and ON while Rainbow runs; verify the strip stays
+   off for at least ten seconds before switching it back on.
+6. Confirm the bulb and mouse still work. If power control regresses, revert
+   to the previous Git commit and fully restart SignalRGB.
+7. If the strip freezes again, send the screenshot containing response age,
+   source, and any "Waiting for genuine power response" messages.
 
 ## Validation and limitations
 
-JavaScript syntax and simulated tests pass: elevated bulb color cadence,
-rate limiting, changed-solid-color responsiveness, static retry cap,
-confirmed static deduplication, unknown/OFF/stale gating, fresh ON recovery,
-and the v0.6 strip frame and power checks. The strip-rendering code is
-unchanged. Hardware performance is not guaranteed; the bulb may apply LAN
-commands more slowly than the software cap. The new independent color
-cadence can send color writes between power polls, creating a longer race
-than v0.6 if an external OFF command has not yet reached the renderer.
-If the bulb wakes itself up or flickers, stop testing and roll back the
-repository to v0.6, then completely restart SignalRGB.
+Syntax and simulated tests pass: 60 seconds of continuous animation with
+only the heartbeat replying, 12-segment packet layout and checksum, bounded
+query traffic, invalid status ignored, pause after full response loss,
+recovery after a genuine ON response, OFF suppression, and unchanged H6004
+rendering code. This is not hardware-tested. The stock heartbeat may not
+return a usable power response on a specific firmware; in that case the
+new diagnostics will help identify the next step. The existing short
+race between an external OFF and its reported power status remains.
