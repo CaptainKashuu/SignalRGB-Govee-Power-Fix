@@ -7,7 +7,7 @@ const MODELS = {
     H6004: { label: "Govee H6004 (Power Aware)", pixels: 20, sample: 10, kind: "Bulb" },
     H619Z: { label: "Govee H619Z (Power Aware)", pixels: 12, sample: 6, kind: "Strip" }
 };
-const TAG = "[Govee PA 0.6]";
+const TAG = "[Govee PA 0.7]";
 const STRIP_POLL_MS = 150;
 // SignalRGB may propagate LAN replies to the renderer about once per second.
 const STRIP_FRESH_MS = 2000;
@@ -23,10 +23,12 @@ function supported(sku) {
 }
 const POLL_MS = 500;
 const FRESH_MS = 1000;
+const BULB_FRAME_MS = 125;
+const BULB_RETRY_MS = 1500;
 const DISCOVERY_MS = 15000;
 
 export function Name() { return "Govee H6004 Power Aware"; }
-export function Version() { return "0.6.0"; }
+export function Version() { return "0.7.0"; }
 export function Type() { return "network"; }
 export function Publisher() { return "Independent test integration"; }
 export function Size() { return [20, 1]; }
@@ -40,12 +42,14 @@ let modeSeen = null;
 let requestedColor = null;
 let attempts = 0;
 let lastSend = -Infinity;
+let lastBulbColorSent = null;
+let bulbStale = false;
 let lastDiagnostic = -Infinity;
 let started = 0;
 let warned = false;
 let profile = null;
 
-// Strip renderer only. The H6004 retains its existing power gate.
+// Strip renderer only. Unchanged from v0.6.
 let streamActive = false;
 let streamReadyAt = 0;
 let streamLastFrame = null;
@@ -53,7 +57,7 @@ let streamLastWrite = -Infinity;
 let streamLastLog = -Infinity;
 
 function report(message) {
-    device.log("[" + (profile ? controller.sku : "Govee") + " PA 0.6] " + message);
+    device.log("[" + (profile ? controller.sku : "Govee") + " PA 0.7] " + message);
 }
 
 function normalizeRgb(values) {
@@ -89,6 +93,8 @@ export function Initialize() {
     requestedColor = null;
     attempts = 0;
     lastSend = -Infinity;
+    lastBulbColorSent = null;
+    bulbStale = false;
     lastDiagnostic = -Infinity;
     started = Date.now();
     warned = false;
@@ -98,7 +104,7 @@ export function Initialize() {
     streamLastWrite = -Infinity;
     streamLastLog = -Infinity;
     report("Active; waiting for LAN power status." +
-        (controller.sku === "H619Z" ? " 12-segment stream, max 30 fps." : ""));
+        (controller.sku === "H619Z" ? " 12-segment stream, max 30 fps." : " Uniform color, max 8 updates/sec."));
 }
 
 // Uses the existing H619Z DreamView packet format from the stock plugin:
@@ -189,56 +195,72 @@ export function Render() {
     }
     const stamp = Number(controller.statusAt || 0);
     const power = controller.power;
-    const fresh = stamp > handledStatus && stamp >= started &&
-        now >= stamp && now - stamp <= FRESH_MS;
+    const validStamp = stamp > 0 && stamp >= started && now >= stamp;
+    const newStatus = validStamp && stamp > handledStatus && (power === 0 || power === 1);
+    const allowed = validStamp && now - stamp <= FRESH_MS && power === 1;
 
-    // Consume each new status once. Unknown, stale, and off states never write.
-    if (fresh && (power === 0 || power === 1)) {
+    // Only a real LAN power transition resets the bulb state. A brief stale
+    // status pauses writes, but does not discard the static retry history.
+    if (newStatus) {
         handledStatus = stamp;
         if (modeSeen !== power) {
-            report(power === 1 ? "ON: sync allowed." : "OFF: sync paused.");
             modeSeen = power;
             requestedColor = null;
+            lastBulbColorSent = null;
             attempts = 0;
             lastSend = -Infinity;
+            report(power === 1 ? "ON: color updates allowed." : "OFF: color updates paused.");
         }
-        if (power === 1) {
-            const sample = device.color(profile.sample, 0);
-            const rgb = normalizeRgb(sample);
-            const desired = rgbKey(rgb);
-            const observed = controller.reportedRgb;
-            const temperature = Number(controller.reportedTemperature);
-            const changed = desired !== requestedColor;
-            if (changed) {
-                requestedColor = desired;
-                attempts = 0;
-                lastSend = -Infinity;
-            }
-            if (changed || now - lastDiagnostic >= 5000) {
-                lastDiagnostic = now;
-                report("Canvas RGB: " + (desired || "invalid") +
-                    " | " + profile.kind + " RGB: " + (observed || "unknown") +
-                    " | CT: " + temperature);
-            }
-            const alreadyMatches = observed === desired && temperature === 0;
-            // At most three writes per requested color, with a 1.5s retry
-            // spacing. Every write still needs a new confirmed ON status.
-            // Once the device confirms the color, stop retrying.
-            if (desired !== null && !alreadyMatches && attempts < 3 &&
-                now - lastSend >= 1500) {
-                const result = transmit("colorwc", {
-                    color: { r: rgb[0], g: rgb[1], b: rgb[2] },
-                    colorTemInKelvin: 0
-                });
-                attempts++;
-                lastSend = now;
-                report("colorwc " + desired + " attempt " + attempts +
-                    "; send result: " + String(result));
-            } else if (alreadyMatches && attempts > 0 && attempts <= 3) {
-                attempts = 4;
-                report(profile.kind + " confirmed RGB " + desired);
-            }
+    }
+    if (allowed) {
+        if (bulbStale) report("Fresh ON status: color updates resumed.");
+        bulbStale = false;
+        // Sample animation every render, not just when a new status arrives.
+        // Keep the original one-second power gate; no color commands are
+        // sent when status is OFF, unknown or stale.
+        const rgb = normalizeRgb(device.color(profile.sample, 0));
+        const desired = rgbKey(rgb);
+        const observed = controller.reportedRgb;
+        const temperature = Number(controller.reportedTemperature);
+        if (desired !== requestedColor) {
+            requestedColor = desired;
+            attempts = 0;
+            // Do not reset lastSend here: enforce pacing across color changes.
         }
+        if (now - lastDiagnostic >= 5000) {
+            lastDiagnostic = now;
+            report("Canvas RGB: " + (desired || "invalid") +
+                " | Bulb RGB: " + (observed || "unknown") + " | CT: " + temperature);
+        }
+
+        // A status older than the last write cannot confirm the latest color.
+        const confirmedMatches = desired !== null && observed === desired &&
+            temperature === 0 && stamp > lastSend;
+        if (confirmedMatches && attempts > 0 && attempts <= 3) {
+            attempts = 4;
+            report("Bulb confirmed RGB " + desired);
+        }
+        const nextFrame = desired !== lastBulbColorSent && !confirmedMatches;
+        const retry = desired === lastBulbColorSent && !confirmedMatches &&
+            newStatus && stamp > lastSend && now - lastSend >= BULB_RETRY_MS;
+
+        // Send only changed colors at up to 8 updates/sec. For a static color,
+        // retry only on a subsequent status, at most three writes in total.
+        // All writes remain conditional on a recent affirmative ON response.
+        if (desired !== null && attempts < 3 &&
+            now - lastSend >= BULB_FRAME_MS && (nextFrame || retry)) {
+            const result = transmit("colorwc", {
+                color: { r: rgb[0], g: rgb[1], b: rgb[2] },
+                colorTemInKelvin: 0
+            });
+            lastBulbColorSent = desired;
+            attempts++;
+            lastSend = now;
+            if (retry) report("colorwc retry " + attempts + "; send result: " + String(result));
+        }
+    } else if (validStamp && power === 1 && !bulbStale) {
+        bulbStale = true;
+        report("Power status stale: bulb color updates paused.");
     }
 
     if (now - lastPoll >= POLL_MS) {
