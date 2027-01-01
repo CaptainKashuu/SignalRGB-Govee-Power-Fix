@@ -7,9 +7,13 @@ const MODELS = {
     H6004: { label: "Govee H6004 (Power Aware)", pixels: 20, sample: 10, kind: "Bulb" },
     H619Z: { label: "Govee H619Z (Power Aware)", pixels: 12, sample: 6, kind: "Strip" }
 };
-const TAG = "[Govee PA 0.5]";
+const TAG = "[Govee PA 0.6]";
 const STRIP_POLL_MS = 150;
-const STRIP_FRESH_MS = 400;
+// SignalRGB may propagate LAN replies to the renderer about once per second.
+const STRIP_FRESH_MS = 2000;
+// A short stale interval pauses frames, but does not re-enter DreamView.
+// A longer outage may mean the strip has rebooted or changed modes.
+const STRIP_REARM_MS = 5000;
 const STRIP_FRAME_MS = 33;
 const STRIP_KEEPALIVE_MS = 250;
 const STRIP_READY_MS = 30;
@@ -22,7 +26,7 @@ const FRESH_MS = 1000;
 const DISCOVERY_MS = 15000;
 
 export function Name() { return "Govee H6004 Power Aware"; }
-export function Version() { return "0.5.0"; }
+export function Version() { return "0.6.0"; }
 export function Type() { return "network"; }
 export function Publisher() { return "Independent test integration"; }
 export function Size() { return [20, 1]; }
@@ -49,7 +53,7 @@ let streamLastWrite = -Infinity;
 let streamLastLog = -Infinity;
 
 function report(message) {
-    device.log("[" + (profile ? controller.sku : "Govee") + " PA 0.5] " + message);
+    device.log("[" + (profile ? controller.sku : "Govee") + " PA 0.6] " + message);
 }
 
 function normalizeRgb(values) {
@@ -117,23 +121,28 @@ function freshStripOn(now) {
 
 function renderStrip(now) {
     const stamp = Number(controller.statusAt || 0);
-    const fresh = stamp > 0 && stamp >= started && now >= stamp &&
-        now - stamp <= STRIP_FRESH_MS;
+    const validStamp = stamp > 0 && stamp >= started && now >= stamp;
+    const confirmedOff = validStamp && controller.power === 0;
     const allowed = freshStripOn(now);
 
     if (!allowed) {
-        if (modeSeen !== (fresh && controller.power === 0 ? 0 : -1)) {
-            modeSeen = fresh && controller.power === 0 ? 0 : -1;
-            report(modeSeen === 0 ? "OFF: stream paused." : "Power unknown/stale: stream paused.");
+        const pausedMode = confirmedOff ? 0 : -1;
+        if (modeSeen !== pausedMode) {
+            modeSeen = pausedMode;
+            report(confirmedOff ? "OFF: stream paused." : "Power unknown/stale: frames paused.");
         }
-        // Never issue a stream or mode command while OFF or unconfirmed.
-        streamActive = false;
+        // A genuinely OFF strip or changed/missing device identity invalidates the mode.
+        // For a brief stale-ON interval, stop sending every frame but keep mode ownership:
+        // another ON reply should not cause a potentially visible DreamView mode reset.
+        const briefStaleOn = validStamp && controller.power === 1 &&
+            now - stamp < STRIP_REARM_MS;
+        if (!briefStaleOn) streamActive = false;
         streamLastFrame = null;
         streamLastWrite = -Infinity;
     } else {
         if (modeSeen !== 1) {
             modeSeen = 1;
-            report("ON: segmented stream allowed.");
+            report(streamActive ? "ON: segmented stream resumed without mode reset." : "ON: segmented stream allowed.");
         }
         if (!streamActive) {
             // Only enter streaming mode after a fresh confirmed ON reply.
