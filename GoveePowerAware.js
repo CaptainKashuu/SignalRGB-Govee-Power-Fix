@@ -7,7 +7,7 @@ const MODELS = {
     H6004: { label: "Govee H6004 (Power Aware)", pixels: 20, sample: 10, kind: "Bulb" },
     H619Z: { label: "Govee H619Z (Power Aware)", pixels: 12, sample: 6, kind: "Strip" }
 };
-const TAG = "[Govee PA 0.8]";
+const TAG = "[Govee PA 0.9]";
 // Match the stock strip streaming heartbeat and reduce excessive polling.
 // devStatus remains the primary power query; status is a second read-only probe.
 const STRIP_POLL_MS = 500;
@@ -33,7 +33,7 @@ const BULB_RETRY_MS = 1500;
 const DISCOVERY_MS = 15000;
 
 export function Name() { return "Govee H6004 Power Aware"; }
-export function Version() { return "0.8.0"; }
+export function Version() { return "0.9.0"; }
 export function Type() { return "network"; }
 export function Publisher() { return "Independent test integration"; }
 export function Size() { return [20, 1]; }
@@ -49,6 +49,11 @@ let attempts = 0;
 let lastSend = -Infinity;
 let lastBulbColorSent = null;
 let bulbStale = false;
+// Snapshot the bulb's own visible color before the first SignalRGB write in
+// each ON session. Only the H6004 uses this state.
+let bulbRestoreColor = null;
+let bulbWroteColor = false;
+let bulbBlackLogged = false;
 let lastDiagnostic = -Infinity;
 let started = 0;
 let warned = false;
@@ -64,7 +69,7 @@ let stripLastHeartbeat = -Infinity;
 let stripLastWaitLog = -Infinity;
 
 function report(message) {
-    device.log("[" + (profile ? controller.sku : "Govee") + " PA 0.8] " + message);
+    device.log("[" + (profile ? controller.sku : "Govee") + " PA 0.9] " + message);
 }
 
 function normalizeRgb(values) {
@@ -73,6 +78,23 @@ function normalizeRgb(values) {
 
 function rgbKey(values) {
     return values.length === 3 && values.every(Number.isFinite) ? values.join(",") : null;
+}
+
+// H6004 can become visually dark while remaining logically ON after a
+// colorwc black frame. Keep pure black out of the bulb's LAN color stream.
+function visibleBulbColor(rgb, temperature) {
+    const ct = Number(temperature);
+    const channels = typeof rgb === "string" && rgb.length ? rgb.split(",").map(Number) : [];
+    const validRgb = channels.length === 3 &&
+        channels.every(value => Number.isInteger(value) && value >= 0 && value <= 255);
+    if (Number.isFinite(ct) && ct > 0 && Number.isInteger(ct)) {
+        return {
+            color: validRgb && channels.some(value => value > 0) ? { r: channels[0], g: channels[1], b: channels[2] } : { r: 255, g: 255, b: 255 },
+            colorTemInKelvin: ct
+        };
+    }
+    if (!validRgb || channels.every(value => value === 0)) return null;
+    return { color: { r: channels[0], g: channels[1], b: channels[2] }, colorTemInKelvin: 0 };
 }
 
 function transmit(command, data) {
@@ -102,6 +124,9 @@ export function Initialize() {
     lastSend = -Infinity;
     lastBulbColorSent = null;
     bulbStale = false;
+    bulbRestoreColor = null;
+    bulbWroteColor = false;
+    bulbBlackLogged = false;
     lastDiagnostic = -Infinity;
     started = Date.now();
     warned = false;
@@ -234,6 +259,9 @@ export function Render() {
             modeSeen = power;
             requestedColor = null;
             lastBulbColorSent = null;
+            bulbRestoreColor = null;
+            bulbWroteColor = false;
+            bulbBlackLogged = false;
             attempts = 0;
             lastSend = -Infinity;
             report(power === 1 ? "ON: color updates allowed." : "OFF: color updates paused.");
@@ -249,6 +277,21 @@ export function Render() {
         const desired = rgbKey(rgb);
         const observed = controller.reportedRgb;
         const temperature = Number(controller.reportedTemperature);
+        // Capture only a genuine, fresh ON reply before changing the bulb.
+        if (!bulbWroteColor && !bulbRestoreColor) {
+            bulbRestoreColor = visibleBulbColor(observed, temperature);
+        }
+        // Never turn a logically ON bulb invisibly black, even if SignalRGB
+        // sends a final blackout frame before Shutdown() is called.
+        // Treat a black canvas as a hold-last-visible-color instruction.
+        if (desired === "0,0,0") {
+            if (!bulbBlackLogged) {
+                report("Black canvas frame suppressed; preserving visible bulb state.");
+                bulbBlackLogged = true;
+            }
+        } else {
+            bulbBlackLogged = false;
+        }
         if (desired !== requestedColor) {
             requestedColor = desired;
             attempts = 0;
@@ -274,13 +317,14 @@ export function Render() {
         // Send only changed colors at up to 8 updates/sec. For a static color,
         // retry only on a subsequent status, at most three writes in total.
         // All writes remain conditional on a recent affirmative ON response.
-        if (desired !== null && attempts < 3 &&
+        if (desired !== null && desired !== "0,0,0" && attempts < 3 &&
             now - lastSend >= BULB_FRAME_MS && (nextFrame || retry)) {
             const result = transmit("colorwc", {
                 color: { r: rgb[0], g: rgb[1], b: rgb[2] },
                 colorTemInKelvin: 0
             });
             lastBulbColorSent = desired;
+            bulbWroteColor = true;
             attempts++;
             lastSend = now;
             if (retry) report("colorwc retry " + attempts + "; send result: " + String(result));
@@ -306,6 +350,21 @@ export function Shutdown() {
     // Never send a mode or color command to an OFF or unknown light.
     if (profile && controller.sku === "H619Z" && streamActive && freshStripOn(Date.now())) {
         transmit("razer", { pt: "uwABsQAL" });
+    }
+    // H6004 has no strip-style streaming mode to release. Restore its
+    // captured visible scene only after confirming it remains ON.
+    if (profile && controller.sku === "H6004" && bulbWroteColor) {
+        const now = Date.now();
+        const stamp = Number(controller.statusAt || 0);
+        const freshOn = stamp > 0 && stamp >= started && now >= stamp &&
+            now - stamp <= FRESH_MS && controller.power === 1;
+        if (freshOn && bulbRestoreColor) {
+            const result = transmit("colorwc", bulbRestoreColor);
+            report("Restored pre-SignalRGB bulb color; send result: " + String(result));
+        } else {
+            report(freshOn ? "No visible pre-SignalRGB color to restore; leaving last visible color." :
+                "Bulb power OFF/unknown/stale; no restore command sent.");
+        }
     }
     streamActive = false;
     if (profile) report("Stopped; no power command sent.");

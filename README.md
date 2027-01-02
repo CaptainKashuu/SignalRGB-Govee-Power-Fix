@@ -1,45 +1,58 @@
-# Govee Power Aware — experimental v0.8
+# Govee Power Aware — experimental v0.9
 
 Independent SignalRGB network add-on; not affiliated with SignalRGB or Govee.
 Supports H6004 bulbs and H619Z RGBIC Pro strips. No fixed local IP addresses,
 MAC addresses, API keys, accounts or explicit power-on commands.
 
-## Changes from v0.7
+## Changes from v0.8
 
-- H619Z: restores the stock DreamView renderer's periodic `status` heartbeat
-  (once per second), alongside the usual `devStatus` power query at 500 ms.
-  Queries are staggered and continue during a stale-power pause to recover
-  when a genuine reply resumes. This reduces status-query traffic from v0.7.
-- H619Z: keeps 12 independent segments and up to about 30 FPS. Keeps the
-  two-second maximum ON-status age. A confirmed OFF, missing, or stale
-  response pauses color and mode writes; no successful UDP send is treated
-  as an affirmation of power. Brief stale intervals preserve stream mode.
-- H619Z: device console reports the age/source of the last actual power
-  response, and discovery console logs received replies or stale ages. These
-  diagnostics distinguish missing replies from a renderer update problem.
-- H6004: v0.7 renderer and polling policy are unchanged. No Logitech changes.
+The H6004 went dark when the PC shut down, but remained responsive to a Google
+Home color command. A dark/black LAN color with a logically ON power state
+is a plausible cause: v0.8 sent pure black to the bulb and had no bulb
+shutdown color restoration.
 
-## Update and test
+- H6004: suppress pure-black canvas frames. The bulb holds its last visible
+  color instead of going dark while logically ON. This also handles the
+  possibility that SignalRGB renders a black frame immediately before exit.
+- H6004: capture the existing visible RGB color or white color temperature
+  from genuine ON status before the first SignalRGB color write in each
+  ON session. Restore it on normal shutdown only if the bulb has been
+  changed and a recent ON response still confirms power. Never send an
+  explicit power-on command, adjust brightness, or issue a guessed scene.
+- H619Z: v0.8 streaming, heartbeat, polling, layout, and shutdown behavior
+  unchanged. No Logitech changes.
 
-1. Extract the archive and replace its three files in the existing GitHub
-   add-on repository. Commit, fully quit SignalRGB, and relaunch it.
-2. Keep the stock Govee integration disabled and LAN Control enabled.
-3. Confirm the H619Z device console shows `[H619Z PA 0.8]`.
-4. Run Rainbow for at least two minutes. Check whether it freezes or flickers.
-5. Test Google Home OFF and ON while Rainbow runs; verify the strip stays
-   off for at least ten seconds before switching it back on.
-6. Confirm the bulb and mouse still work. If power control regresses, revert
-   to the previous Git commit and fully restart SignalRGB.
-7. If the strip freezes again, send the screenshot containing response age,
-   source, and any "Waiting for genuine power response" messages.
+## Install and test
+
+1. Extract the archive; replace the three files in your existing add-on
+   repository and commit them. Keep your v0.8 commit for rollback.
+2. Fully quit SignalRGB, then relaunch it. Keep the stock Govee integration
+   disabled and LAN Control enabled.
+3. Confirm the device console reports [H6004 PA 0.9] and [H619Z PA 0.9].
+4. Set a distinct color on each light in Govee Home while SignalRGB is closed.
+5. Launch SignalRGB, change the effect, and verify both lights sync.
+6. Turn both lights OFF through Google while SignalRGB runs; verify they stay
+   off. Turn them ON and verify synchronization.
+7. Shut down the computer normally with both lights on. Check whether the
+   bulb remains visible or restores its previous color, and the strip restores
+   as before. Ask Google to turn both lights OFF and ON.
+8. Repeat with the lights OFF before shutdown; they should remain off.
+9. If the bulb still goes dark, repeat by fully quitting SignalRGB without
+   shutting down Windows. Compare the physical bulb and device console logs,
+   including "Restored pre-SignalRGB bulb color" or "no restore command sent."
 
 ## Validation and limitations
 
-Syntax and simulated tests pass: 60 seconds of continuous animation with
-only the heartbeat replying, 12-segment packet layout and checksum, bounded
-query traffic, invalid status ignored, pause after full response loss,
-recovery after a genuine ON response, OFF suppression, and unchanged H6004
-rendering code. This is not hardware-tested. The stock heartbeat may not
-return a usable power response on a specific firmware; in that case the
-new diagnostics will help identify the next step. The existing short
-race between an external OFF and its reported power status remains.
+Eight offline simulated cases passed, including black suppression, RGB and
+white-temperature restoration, no extra write if untouched, OFF/stale/no-scene
+suppression, per-ON-session capture, and packet-for-packet parity with v0.8's
+H619Z renderer during 60 seconds of animation and shutdown.
+
+This patch is not hardware-tested. Actual shutdown may terminate the network
+service before the final command arrives; black-frame protection still applies
+during rendering. Pure-black effect frames intentionally hold the bulb's last
+visible color; use Google Home/Govee Home for true OFF. Brightness is not
+changed by the integration, and non-black color restoration is best-effort
+rather than an exact restoration of a dynamic Govee scene. A stale reply
+intentionally prevents any restore write. If the regression worsens, revert
+to the v0.8 commit and fully restart SignalRGB.
